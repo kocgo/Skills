@@ -1,113 +1,29 @@
 # Trigger
 
-A software factory is a system in which agents, meaning programs driven by a language model, do software work, and ordinary code around them decides which work gets done and checks the result. A Trigger is the part of that system that notices something happened in the outside world and brings it in.
+A Trigger is the part of a software factory that notices something happened in the outside world and brings it in.
 
-A Trigger only makes sense once you know what it feeds, so this explanation goes in dependency order:
+This document builds on [State transitions](./state-transitions.md), which explains Items, the transition function, Rules and Tasks. Read that first. In one line each, what you need from it:
 
-1. Item: a thing the factory keeps track of
-2. State transition: how an Item changes, and how to write one
-3. Rule and Task: how work gets generated
-4. Trigger: how Items arrive from outside
-5. The model: every table, written down
-6. A firing, step by step
-7. What to leave out of a first version
+- An **Item** is the factory's record of one real thing, such as a pull request, with a state and a version.
+- The **transition function** is the only code allowed to change an Item's state. It logs the change and runs the Rules.
+- A **Rule** says: when an Item of this type enters this state, create this Task.
+- A **Task** is one finite piece of work that an agent picks up from a queue.
 
-The running example is a factory that reviews pull requests on a repository called `payments-api`.
+The concepts here, in dependency order:
 
-## 1. Item
+1. Trigger: how Items arrive from outside
+2. How a Trigger leads to a Task
+3. The model
+4. A firing, step by step
+5. What to leave out of a first version
 
-An Item is a record of one real thing the factory cares about, together with the state that thing is in. Pull request 412 on `payments-api` is an Item. Its state might be `not_reviewed`.
+The running example is the same factory, which reviews pull requests on a repository called `payments-api`.
 
-The pull request itself lives on the code host, so the Item is the factory's own note about it: which pull request, which version of it, and how far the factory has got with it. The version matters because a pull request changes. If the author pushes a new commit, it is the same pull request but different code, so the Item stores the latest commit hash, say `a1b2c3`, as its version.
+## 1. Trigger
 
-Each type of Item has a small, fixed set of states. For a pull request, three are enough to start: `not_reviewed`, `reviewed` and `changes_requested`.
+The transition function explains what happens once an Item exists. A Trigger is how it comes to exist without a person typing a request.
 
-## 2. State transition
-
-A state transition is one move of one Item from one state to another, such as pull request 412 going from `not_reviewed` to `reviewed`.
-
-The factory needs two things from transitions, and both come from the same decision. It needs to know what happened, so that a week later you can ask how pull request 412 came to be marked reviewed and get an answer. And it needs to react, so that an Item entering a state can cause the next piece of work. You get both by allowing exactly one function in the whole codebase to change an Item's state. Nothing else writes the state column, and that includes agents.
-
-You write transitions in two parts. The first is data: for each Item type, the moves that are legal.
-
-```ts
-const transitions = {
-  pull_request: {
-    initial: 'not_reviewed',
-    allowed: [
-      ['not_reviewed', 'reviewed'],
-      ['not_reviewed', 'changes_requested'],
-      ['changes_requested', 'not_reviewed'],
-      ['reviewed', 'not_reviewed'],
-      ['not_reviewed', 'not_reviewed'], // a new version arrived before review
-    ],
-  },
-}
-```
-
-The second is the function. It does four things inside a single database transaction, which means the database guarantees that either all four happen or none do.
-
-```ts
-async function transition(itemId, to, actor, proof) {
-  return db.transaction(async (tx) => {
-    const item = await tx.items.lockById(itemId)
-    assertAllowed(item.type, item.state, to)          // 1. is this move legal?
-
-    await tx.items.update(itemId, { state: to })      // 2. change the state
-
-    await tx.transitionLog.insert({                   // 3. record that it happened
-      itemId, itemType: item.type,
-      from: item.state, to, actor, proof, at: now(),
-    })
-
-    await runRules(tx, { ...item, state: to })        // 4. generate the next work
-  })
-}
-```
-
-The single transaction is what makes the factory safe to kill at any moment. Suppose steps 2 and 4 were separate, and the process died between them. Pull request 412 would sit in `not_reviewed` forever with no review on its way, and nothing in the system would know. With one transaction, a crash leaves the pull request either untouched or fully moved with its review already queued.
-
-The `actor` is whoever caused the move: an agent, a person, or a Trigger. The `proof` is a link to whatever shows the move was justified, such as a test run. The log is never updated or deleted, only added to, so reading the rows for one Item in time order gives you its whole history.
-
-## 3. Rule and Task
-
-A Task is one finite piece of work: "review pull request 412 at commit `a1b2c3`". It waits in a queue, a worker claims it, and it ends with an outcome from a short fixed list such as `approved` or `changes_needed`. A Task is where an agent does its job.
-
-A Rule is one line of data that says: when an Item of this type enters this state, create this Task.
-
-```ts
-const rules = [
-  { itemType: 'pull_request', to: 'not_reviewed', enqueue: { queue: 'review', taskType: 'review_pull_request' } },
-]
-```
-
-`runRules`, which step 4 above calls, finds the Rules that match the Item's type and new state and inserts a Task for each one.
-
-```ts
-async function runRules(tx, item) {
-  for (const rule of rules.filter(r => r.itemType === item.type && r.to === item.state)) {
-    await tx.tasks.insertIfAbsent({
-      key: `${rule.enqueue.taskType}:${item.id}:${item.version}`,
-      queue: rule.enqueue.queue,
-      type: rule.enqueue.taskType,
-      itemId: item.id,
-      status: 'queued',
-    })
-  }
-}
-```
-
-So this is how Tasks are generated: nobody decides to create them. A state changes, a Rule matches, and a Task appears in the same transaction. The review agent does not know where pull requests come from, and whatever put the pull request into `not_reviewed` does not know that reviews exist.
-
-The `key` is what stops the same work being queued twice. It is built from the Task type, the Item and the Item's version, and the tasks table has a uniqueness constraint on it, so a second insert with the same key does nothing. A new commit changes the version, which changes the key, which is why a new commit gets a new review and a repeated event does not. A worker that picks up a Task for an older version than the Item now has should drop it, because the code it was asked to review has been replaced.
-
-When the Task ends, the code running the worker turns its outcome into the next transition: `approved` moves the pull request to `reviewed`, `changes_needed` moves it to `changes_requested`. That goes through `transition` like everything else, so it is logged and can fire further Rules. Agents can still create a Task by hand when they find something no Rule covers, but any step that must always happen belongs in a Rule, because a Rule cannot forget.
-
-## 4. Trigger
-
-Everything so far explains what happens once an Item exists. A Trigger is how it comes to exist without a person typing a request.
-
-A Trigger is a standing instruction, in code, of the form "keep watching this source, and tell the factory about anything new". The one in the example says: every five minutes, ask the code host for pull requests on `payments-api` that are new or have new commits. For each one it finds, it makes sure there is an Item at the right version in its initial state. That is all it does. The Item entering `not_reviewed` fires the Rule, the Rule creates the review Task, and the Trigger never hears about any of it.
+A Trigger is a standing instruction, in code, of the form "keep watching this source, and tell the factory about anything new". The one in the example says: every five minutes, ask the code host for pull requests on `payments-api` that are new or have new commits. For each one it finds, it makes sure there is an Item at the right version in its initial state. That is all it does.
 
 A Trigger is not a Task, even though it is tempting to build it as a Task that never finishes. A Task ends and has an outcome. A Trigger has neither. It is switched on or off, and each time it runs it either finds something or doesn't. Keeping them as separate things means your queue never contains work that is permanently "in progress".
 
@@ -115,9 +31,22 @@ A Trigger also never uses a language model. "What is new on this repository sinc
 
 There are two kinds worth building first. A **watcher** polls an outside system, as above. A **schedule** has no outside system and simply fires on a timer, creating one Task each time, such as a nightly clean-up. A third kind, a webhook, is one where the outside system calls the factory the moment something happens. It does the same job as a watcher without the polling delay, and it needs the factory to be reachable from outside.
 
-## 5. The model
+## 2. How a Trigger leads to a Task
 
-These are the five tables the pieces above need, with only the fields a first version uses.
+A watcher never creates a Task. It creates or updates an Item by calling the transition function, and the Rules do the rest. Following pull request 412 through:
+
+1. The watcher polls and learns that pull request 412 exists at commit `a1b2c3`.
+2. No Item exists for it, so the watcher creates one and calls the transition function to put it in `not_reviewed`, with itself as the actor.
+3. Inside that same call, the Rule "pull request enters `not_reviewed`" matches and inserts a review Task.
+4. A review agent claims the Task.
+
+The watcher is finished after step 2 and never hears about steps 3 and 4. This separation is the point. A pull request that arrives some other way, added by hand or opened by one of the factory's own agents, enters `not_reviewed` through the same function and gets its review from the same Rule. And you can change what happens to new pull requests by editing Rules, without touching the Trigger.
+
+A schedule is the one exception, because it has no Item to move. It inserts its Task directly.
+
+## 3. The model
+
+Only the fields a first version uses. The Item, Rule and Task tables are in [State transitions](./state-transitions.md#7-the-model).
 
 **Trigger**
 
@@ -134,69 +63,46 @@ These are the five tables the pieces above need, with only the fields a first ve
 | `cursor` | A bookmark recording how far into the source this Trigger has read |
 | `lastSuccessAt`, `lastError` | Enough to tell whether it is healthy |
 
-**Item**
+An **adapter** is a plain function that knows how to read one source. It is code in the factory, chosen by name, not something defined at runtime.
 
-| Field | Meaning |
-|---|---|
-| `id`, `type` | Identity and Item type |
-| `externalId` | The thing's name in the outside world, for example `payments-api#412` |
-| `version` | Its current version, for example a commit hash |
-| `state` | Current state |
-| `payload` | Whatever details agents need |
+```ts
+interface Adapter<Config, Cursor> {
+  itemType: string
+  // Events since the cursor, oldest first, and a cursor that covers them
+  poll(config: Config, cursor: Cursor | null): Promise<{ events: SourceEvent[]; nextCursor: Cursor }>
+  // A cursor meaning "now"
+  initialCursor(config: Config): Promise<Cursor>
+}
 
-Unique on (`type`, `externalId`).
+interface SourceEvent {
+  externalId: string   // for example "payments-api#412"
+  version: string      // for example a commit hash
+  payload: object
+}
+```
 
-**Transition log**
-
-| Field | Meaning |
-|---|---|
-| `id`, `at` | Identity and time |
-| `itemId`, `itemType` | Which Item moved |
-| `from`, `to` | The move |
-| `actor` | The agent, person or Trigger that caused it |
-| `proof` | Link to the evidence, if any |
-
-**Rule**
-
-| Field | Meaning |
-|---|---|
-| `itemType`, `to` | The state change it reacts to |
-| `enqueue` | The queue and Task type to create |
-
-**Task**
-
-| Field | Meaning |
-|---|---|
-| `id`, `queue`, `type` | Identity and routing |
-| `itemId` | The Item it works on |
-| `key` | Unique. Stops duplicates |
-| `status` | `queued`, `claimed`, `done` or `failed` |
-| `outcome` | Set when done, from a fixed list per Task type |
-
-Rules and the allowed-transition lists can live in code at first. They only need to be tables once you want to change them without deploying.
-
-## 6. A firing, step by step
+## 4. A firing, step by step
 
 A firing is one run of one Trigger. A small loop wakes every minute, finds the enabled Triggers whose interval has elapsed, and fires each.
 
 For a watcher, a firing goes like this.
 
-1. Call the adapter with the Trigger's config and cursor. The adapter is a plain function that knows one source. It returns the events since the cursor, oldest first, and a new cursor that covers them. An event here is "pull request 412 is at commit `a1b2c3`".
+1. Call the adapter's `poll` with the Trigger's config and cursor. An event in the result is "pull request 412 is at commit `a1b2c3`".
 2. For each event, look up the Item by type and external identifier.
-   - No such Item: create it, then `transition` it into its initial state.
+   - No such Item: create it, then call the transition function to put it in its initial state.
    - The Item exists at the same version: do nothing.
-   - The Item exists at an older version: store the new version, then `transition` it back to its initial state.
+   - The Item exists at an older version: store the new version, then call the transition function to return it to its initial state.
 3. Save the new cursor and set `lastSuccessAt`.
 
 The order of steps 2 and 3 is what makes a crash harmless. If the process dies partway through step 2, the cursor has not moved, so the next firing gets the same events again. The ones already handled now match an Item at the same version and fall into the "do nothing" case. Nothing is missed and nothing is doubled.
 
-One decision has to be made when a Trigger is first switched on. If `payments-api` already has forty open pull requests and the cursor starts empty, the first firing reports all forty and the factory queues forty reviews. That is rarely what anyone wanted, so by default the cursor starts at "now" and the Trigger sees only what arrives afterwards. Reading the backlog should be something you ask for.
+One decision has to be made when a Trigger is first switched on. If `payments-api` already has forty open pull requests and the cursor starts empty, the first firing reports all forty and the factory queues forty reviews. That is rarely what anyone wanted, so by default the cursor starts at `initialCursor`, meaning "now", and the Trigger sees only what arrives afterwards. Reading the backlog should be something you ask for.
 
 A schedule firing is simpler because there is no source and no cursor. It inserts one Task from the template, with a key built from the Trigger and the scheduled time, so a firing that gets retried cannot create the Task twice.
 
 If the adapter throws, the firing stores the message in `lastError`, leaves the cursor alone and tries again at the next interval.
 
-## 7. What to leave out of a first version
+## 5. What to leave out of a first version
 
 Each of these solves a real problem, but not one a single-user, single-process factory has on day one. Add each when its reason appears.
 
